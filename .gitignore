@@ -1,0 +1,23 @@
+# Virtual environment & Python cache
+.venv/
+__pycache__/
+*.py[cod]
+
+# Secrets & API keys (for Milestone 2)
+.env
+
+# Large audio assets, personal voice data & trained RVC models
+voice_vault/
+*.wav
+*.mp3
+*.pth
+*.index
+
+# Local runtime databases
+memory/*.db
+memory/*.sqlite*
+
+# OS / Editor clutter
+.vscode/
+Thumbs.db
+.DS_Store
