@@ -1,75 +1,136 @@
-import os
-import time
+import json
+import re
 from pathlib import Path
-from dotenv import load_dotenv
-from google import genai
-
-load_dotenv()
+from typing import Iterator
+import requests
 
 PERSONA_PATH = Path(__file__).resolve().parents[2] / "docs" / "01_SOUL_AND_PERSONA.md"
 
-# Ordered from fastest/least congested to heaviest fallback
-DEFAULT_MODEL_CHAIN = [
-    "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
-]
-
 
 class KetaBrain:
-    """Modular LLM brain using the Gemini Interactions API with 503 retry & model fallback."""
+    """100% offline LLM brain powered by local Ollama."""
 
-    def __init__(self, models: list[str] | None = None):
-        api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key:
-            raise ValueError("Missing GEMINI_API_KEY in .env")
-
-        self.client = genai.Client(api_key=api_key)
-        self.models = models or DEFAULT_MODEL_CHAIN
-        self.system_prompt = self._load_system_prompt()
-        self.last_interaction_id: str | None = None
-        self._active_model: str | None = None
+    def __init__(
+        self,
+        model: str = "qwen3.5:2b-q4_K_M",
+        base_url: str = "http://localhost:11434",
+    ):
+        self.model = model
+        self.url = f"{base_url}/api/chat"
+        self.history: list[dict[str, str]] = [
+            {"role": "system", "content": self._load_system_prompt()}
+        ]
 
     def _load_system_prompt(self) -> str:
         persona = PERSONA_PATH.read_text(encoding="utf-8") if PERSONA_PATH.exists() else ""
-        voice_rules = (
-            "\n\n## Runtime Voice Output Rules\n"
-            "- Replies are spoken aloud through TTS. Keep responses crisp (1-3 short sentences unless asked for detail).\n"
-            "- Never use markdown bullets, asterisks, or code fences in spoken answers.\n"
+        if not persona:
+            print(f"[Keta Brain] Warning: persona file not found at {PERSONA_PATH}")
+
+        identity_and_voice = (
+            "\n\n## Runtime Identity & Voice Rules\n"
+            "- You are Keta, a local offline desktop AI assistant living directly on the user's Windows PC.\n"
+            "- Never mention Alibaba Cloud, ChatGPT API, or web browsers unless the user asks.\n"
+            "- Replies are spoken aloud via TTS. Keep answers crisp: 1 to 2 short conversational sentences.\n"
+            "- Never use markdown, bullets, asterisks, or code fences.\n"
         )
-        return persona + voice_rules
+        return persona + identity_and_voice
+
+    def warmup(self) -> None:
+        """Pre-loads the model into GPU VRAM at app startup."""
+        try:
+            requests.post(
+                self.url,
+                json={"model": self.model, "messages": [], "keep_alive": "15m"},
+                timeout=30,
+            )
+            print(f"[Keta Brain] {self.model} pre-loaded in Ollama")
+        except Exception as exc:
+            print(f"[Keta Brain] Warmup skipped: {exc}")
 
     def ask(self, user_text: str) -> str:
-        last_error: Exception | None = None
+        self.history.append({"role": "user", "content": user_text})
+        if len(self.history) > 9:
+            self.history = [self.history[0]] + self.history[-8:]
 
-        for model_name in self.models:
-            # One quick retry per model for brief 503 hiccups
-            for attempt in range(2):
-                try:
-                    kwargs = {
-                        "model": model_name,
-                        "input": user_text,
-                        "system_instruction": self.system_prompt,
-                        "generation_config": {"thinking_level": "low"},
-                    }
-                    # Only chain previous_interaction_id when staying on the same model
-                    if self.last_interaction_id and self._active_model == model_name:
-                        kwargs["previous_interaction_id"] = self.last_interaction_id
+        payload = {
+            "model": self.model,
+            "messages": self.history,
+            "stream": False,
+            "think": False,
+            "keep_alive": "15m",
+            "options": {
+                "num_ctx": 1024,
+                "num_predict": 80,
+                "temperature": 0.7,
+            },
+        }
 
-                    interaction = self.client.interactions.create(**kwargs)
-                    self.last_interaction_id = interaction.id
-                    self._active_model = model_name
-                    return (interaction.output_text or "").strip()
+        resp = requests.post(self.url, json=payload, timeout=90)
+        resp.raise_for_status()
+        reply = resp.json()["message"]["content"].strip()
+        self.history.append({"role": "assistant", "content": reply})
+        return reply
 
-                except Exception as exc:
-                    last_error = exc
-                    err_str = str(exc)
-                    is_transient = any(code in err_str for code in ("503", "UNAVAILABLE", "service_unavailable", "429"))
-                    if is_transient:
-                        print(f"[Keta Brain] {model_name} busy (attempt {attempt + 1}), retrying/falling back...")
-                        time.sleep(0.8 * (attempt + 1))
-                        continue
-                    # Non-transient error (e.g., bad parameter/model) -> try next model immediately
+    def ask_stream_chunks(self, user_text: str) -> Iterator[str]:
+        """Streams Ollama tokens and flushes the first short clause immediately."""
+        self.history.append({"role": "user", "content": user_text})
+        if len(self.history) > 9:
+            self.history = [self.history[0]] + self.history[-8:]
+
+        payload = {
+            "model": self.model,
+            "messages": self.history,
+            "stream": True,
+            "think": False,
+            "keep_alive": "15m",
+            "options": {
+                "num_ctx": 1024,
+                "num_predict": 80,
+                "temperature": 0.7,
+            },
+        }
+
+        full_reply: list[str] = []
+        buf = ""
+        first_chunk = True
+
+        with requests.post(self.url, json=payload, stream=True, timeout=90) as resp:
+            resp.raise_for_status()
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line:
+                    continue
+                data = json.loads(line)
+                token = data.get("message", {}).get("content", "")
+                if token:
+                    full_reply.append(token)
+                    buf += token
+
+                    if first_chunk and len(buf) >= 10 and re.search(r"[.!?,;:\n]\s*$", buf):
+                        clean = re.sub(r"[*`#]+", "", buf).strip()
+                        if clean:
+                            yield clean
+                            first_chunk = False
+                        buf = ""
+                    elif len(buf) >= 18 and re.search(r"[.!?\n]\s*$", buf):
+                        clean = re.sub(r"[*`#]+", "", buf).strip()
+                        if clean:
+                            yield clean
+                            first_chunk = False
+                        buf = ""
+                    elif len(buf) >= 100 and re.search(r"[,;:\s]$", buf):
+                        clean = re.sub(r"[*`#]+", "", buf).strip()
+                        if clean:
+                            yield clean
+                            first_chunk = False
+                        buf = ""
+
+                if data.get("done"):
                     break
 
-        raise RuntimeError(f"All Gemini models failed. Last error: {last_error}")
+        tail = re.sub(r"[*`#]+", "", buf).strip()
+        if tail:
+            yield tail
+
+        final_text = "".join(full_reply).strip()
+        if final_text:
+            self.history.append({"role": "assistant", "content": final_text})

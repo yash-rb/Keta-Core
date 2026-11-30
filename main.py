@@ -1,72 +1,47 @@
 import sys
-import tempfile
-from pathlib import Path
-from PyQt6.QtCore import QThread, pyqtSignal
+import threading
+import traceback
 from PyQt6.QtWidgets import QApplication
 
 from body_ui.keta_canvas import KetaAvatar
 from modules.brain.llm_engine import KetaBrain
-from modules.mouth_tts.player import KetaBridge, AudioPlaybackWorker
-from modules.mouth_tts.tts_engine import synthesize_speech
+from modules.mouth_tts.player import KetaBridge, LivePipelineWorker
+from modules.mouth_tts.tts_engine import warmup_tts
 
-
-class ConversationWorker(QThread):
-    """Runs LLM reasoning + TTS synthesis off the UI thread."""
-
-    audio_ready = pyqtSignal(str)
-
-    def __init__(self, user_text: str, brain: KetaBrain, bridge: KetaBridge):
-        super().__init__()
-        self.user_text = user_text
-        self.brain = brain
-        self.bridge = bridge
-
-    def run(self):
-        self.bridge.engaged_changed.emit(True)
-        self.bridge.state_changed.emit("active")
-        self.bridge.gesture_triggered.emit("thinking", 4.0, True)
-
-        try:
-            reply = self.brain.ask(self.user_text)
-            print(f"[Keta] {reply}")
-
-            out_file = Path(tempfile.gettempdir()) / "keta_reply.mp3"
-            synthesize_speech(reply, out_file)
-            self.audio_ready.emit(str(out_file))
-        except Exception as exc:
-            print(f"[Keta Brain Error] {exc}")
+# Ensure PyQt6 slots always print tracebacks to the terminal instead of failing silently
+sys.excepthook = traceback.print_exception
 
 
 def main():
     app = QApplication(sys.argv)
 
+    # Pre-warm Kokoro in the background so reply #1 has no cold-start delay
+    threading.Thread(target=warmup_tts, daemon=True).start()
+
     keta = KetaAvatar()
     keta.show()
 
     bridge = KetaBridge()
-    bridge.state_changed.connect(keta.set_state)
+    bridge.state_changed.connect(keta.set_worker_state)
     bridge.audio_level_changed.connect(keta.set_audio_level)
     bridge.engaged_changed.connect(keta.set_engaged)
     bridge.animation_triggered.connect(keta.trigger_animation)
     bridge.gesture_triggered.connect(keta.trigger_gesture)
 
     brain = KetaBrain()
+
+    threading.Thread(target=brain.warmup, daemon=True).start()
+
     active_workers = {}
-
-    def play_reply(audio_path: str):
-        if "audio" in active_workers and active_workers["audio"].isRunning():
-            active_workers["audio"].stop()
-            active_workers["audio"].wait()
-
-        player = AudioPlaybackWorker(audio_path, bridge)
-        active_workers["audio"] = player
-        player.start()
 
     def handle_user_prompt(text: str):
         print(f"[You] {text}")
-        worker = ConversationWorker(text, brain, bridge)
-        worker.audio_ready.connect(play_reply)
-        active_workers["brain"] = worker
+        if "pipeline" in active_workers and active_workers["pipeline"].isRunning():
+            active_workers["pipeline"].stop()
+            active_workers["pipeline"].wait(1500)
+
+        worker = LivePipelineWorker(text, brain, bridge)
+        active_workers["pipeline"] = worker
         worker.start()
 
     keta.prompt_submitted.connect(handle_user_prompt)

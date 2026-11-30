@@ -283,6 +283,14 @@ class KetaAvatar(QWidget):
             self.prompt_input.hide()
             w, h = self._base_size
             self.setFixedSize(w, h)
+            
+    def set_worker_state(self, new_state: str):
+        """Handles state changes from LLM/audio workers without closing an open prompt bar."""
+        if self.state == "prompt":
+            if new_state in ("speaking", "active"):
+                self.prompt_input.setPlaceholderText("Ask me anything...")
+            return
+        self.set_state(new_state)
 
 
     def set_audio_level(self, level: float):
@@ -1675,7 +1683,7 @@ class KetaAvatar(QWidget):
         painter.drawPath(gloss)
         painter.restore()
 
-        # 7. Glowing cyan eyes (with soft halo), eyebrows, and subtle oval mouth
+        # 7. Glowing cyan eyes (with soft halo), eyebrows, and live speaking mouth
         l_eye, r_eye, rx, ry, _, _ = self._get_eye_params("prompt")
         blink = 0.15 if 3.95 < self.blink_timer < 4.10 else 1.0
         for pos, side, scale in ((l_eye, -1, 0.90), (r_eye, 1, 1.05)):
@@ -1702,8 +1710,10 @@ class KetaAvatar(QWidget):
         my = (l_eye.y() + r_eye.y()) * 0.5 + 11.5
         painter.setBrush(QColor(105, 238, 252, 160))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(QPointF(mx, my), 4.6, 2.5)
-
+        mouth_w = 4.6 + self.audio_level * 1.4
+        mouth_h = 2.5 + self.audio_level * 4.8
+        painter.drawEllipse(QPointF(mx, my), mouth_w, mouth_h)
+        
     def paintEvent(self, event):
         painter = QPainter(self)
         
@@ -1815,6 +1825,17 @@ class KetaAvatar(QWidget):
         if engaged:
             self.gaze_mode = "forward"   # Make eye contact when a conversation starts
             self.gaze_timer = random.uniform(2.5, 4.5)    
+            
+    def _submit_prompt(self):
+        text = self.prompt_input.text().strip()
+        if not text:
+            return
+        self.prompt_submitted.emit(text)
+        print(f"[Keta Prompt] {text}")
+        self.prompt_input.clear()
+        self.prompt_input.setPlaceholderText("Thinking...")
+        self.prompt_input.setFocus()
+
             
     def _update_gaze(self, dt: float):
         w_center = self.frameGeometry().center()
@@ -1972,14 +1993,16 @@ class KetaAvatar(QWidget):
         self.gesture_duration = duration
         self._gesture_is_manual = manual
 
-    def _submit_prompt(self):
-        text = self.prompt_input.text().strip()
-        if not text:
-            return
-        self.prompt_submitted.emit(text)
-        print(f"[Keta Prompt] {text}")  # Temporary check until LLM brain is wired
-        self.prompt_input.clear()
-        self.set_state("active")
+        def _submit_prompt(self):
+            text = self.prompt_input.text().strip()
+            if not text:
+                return
+            self.prompt_submitted.emit(text)
+            print(f"[Keta Prompt] {text}")
+            self.prompt_input.clear()
+            self.prompt_input.setPlaceholderText("Thinking...")
+            self.prompt_input.setFocus()
+
 
     def mousePressEvent(self, event):
         
@@ -2010,6 +2033,10 @@ class KetaAvatar(QWidget):
             self.trigger_animation("spin_360")
 
     def keyPressEvent(self, event):
+        
+        if event.key() == Qt.Key.Key_Escape and self.state == "prompt":
+            self.set_state("active")
+            return
         key_map = {
             Qt.Key.Key_1: lambda: self.set_state("badge"),
             Qt.Key.Key_2: lambda: self.set_state("active"),
@@ -2017,6 +2044,7 @@ class KetaAvatar(QWidget):
             Qt.Key.Key_4: lambda: self.set_state("card"),
             Qt.Key.Key_5: lambda: self.set_state("emo_robot"),
             Qt.Key.Key_6: lambda: self.set_state("retro_tv"),
+            Qt.Key.Key_6: lambda: self.set_state("prompt_bar"),
             Qt.Key.Key_Space: lambda: self.trigger_animation("spin_360"),
         }
         action = key_map.get(event.key())
