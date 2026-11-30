@@ -38,13 +38,25 @@ def get_system_idle_seconds() -> float:
 class KetaAvatar(QWidget):
     """4-Stage Translucent Cyan-Glass Desktop UI matching Keta's concept sheet."""
 
-    STATES = ("badge", "active", "speaking", "card")
+    STATES = (
+        "badge",
+        "active",
+        "speaking",
+        "card",
+        "emo_robot",
+        "retro_tv",
+        "prompt",
+    )
+
 
     STATE_LABELS = {
         "badge": "01 Idle Badge",
         "active": "02 Active Assistant",
         "speaking": "03 Voice Interaction",
         "card": "04 Expanded Card",
+        "emo_robot": "05 Emo",
+        "retro_tv": "06 Retro Tv",
+        "prompt": "Ask Questions!"
     }
 
     STATE_SIZES = {
@@ -56,6 +68,122 @@ class KetaAvatar(QWidget):
     
     prompt_submitted = pyqtSignal(str)
     mic_toggled = pyqtSignal()
+    
+    def __init__(self):
+            super().__init__()
+            self.state = "active"
+            self.phase = 0.0
+            self.blink_timer = 0.0
+            self.audio_level = 0.0
+            self._target_audio = 0.0
+            self.gaze_x = 0.0
+            self.gaze_y = 0.0
+            self._drag_offset = None
+            self.card_title = "KETA // ACTIVE CONTEXT"
+            self.card_lines = [
+                "Voice pipeline: Liam + Carlin RVC ready",
+                "Monitoring workspace & local context",
+                "Right-click to switch UI stages",
+            ]
+    
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+            )
+            
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+    
+            w, h = self.STATE_SIZES[self.state]
+            self.setFixedSize(w, h)
+    
+            screen = QApplication.primaryScreen().availableGeometry()
+            self.move(
+                screen.x() + (screen.width() - w) // 2,
+                screen.y() + (screen.height() - h) // 2,
+            )
+    
+            self.timer = QTimer(self)
+            self.timer.timeout.connect(self._tick)
+            self.timer.start(16)
+            
+            # Morphing state (handles any state -> any state automatically)
+            self.prev_state = self.state
+            self.morph_t = 1.0          # 1.0 = settled, < 1.0 = morphing
+            self.morph_duration = 0.42  # seconds per liquid transition
+            
+            # One-shot fun motion animations (spin, bounce, etc.)
+            self.active_anim = None     # e.g. "spin_360"
+            self.anim_t = 0.0           # 0.0 -> 1.0
+            self.anim_duration = 0.85   # seconds
+            self._drag_offset = None
+            
+            # 0.0 = tucked inside body (hidden), 1.0 = fully orbiting
+            self.droplet_t = 1.0 if self.state == "active" else 0.0
+            
+            # Dynamic gaze controller
+            self.gaze_x = 0.0
+            self.gaze_y = 0.0
+            self.is_engaged = False          # True when actively talking/working on a topic
+            self.gaze_mode = "forward"       # "forward" | "screen" | "cursor" | "ambient"
+            self.gaze_timer = 3.0            # Seconds until next natural gaze shift
+            self.ambient_target = (0.0, 0.0)
+            self._last_cursor_pos = QCursor.pos()
+            self._cursor_cooldown = 0.0      # Prevents snapping to every tiny mouse twitch
+            
+            # Global selection watcher state
+            self._lmb_was_down = False
+            self._sel_start_pos = None
+            self._is_selecting = False
+            self._selection_focus_pos = None
+            
+            # Active-form liquid hands & gesture engine
+            self.gesture = None
+            self.gesture_t = 0.0
+            self.gesture_duration = 3.2
+            self._gesture_is_manual = False
+            self.idle_threshold = 45.0                 # Must be idle 45s before any random gesture
+            self.random_gesture_timer = random.uniform(60.0, 120.0)
+            
+            #Text Prompt
+            self._base_size = (240, 240)
+            self._prompt_size = (540, 240)
+    
+            # Fine stardust concentrated around Keta -> left side of the bar
+            self._sparkles = [
+                (
+                    random.gauss(125.0, 52.0),           # x: dense near Keta & bridge
+                    random.gauss(0.0, 22.0),             # y: soft vertical spread
+                    random.uniform(0.6, 1.5),            # tiny pinpoint radius
+                    random.uniform(0.0, 6.28),           # twinkle phase
+                    random.random() < 0.14,              # ~14% are 4-point star flares
+                )
+                for _ in range(75)
+            ]
+    
+    
+            # Transparent text input overlaid inside the prompt capsule
+            self.prompt_input = QLineEdit(self)
+            self.prompt_input.setPlaceholderText("Ask me anything...")
+            self.prompt_input.setStyleSheet("""
+                QLineEdit {
+                    background: transparent;
+                    border: none;
+                    color: #d4fbff;
+                    font-size: 16px;
+                    font-family: 'Segoe UI';
+                    selection-background-color: #1f6f82;
+                }
+            """)
+            self.prompt_input.returnPressed.connect(self._submit_prompt)
+            self.prompt_input.hide()
+    
+            # Clickable icon rects (updated during paint)
+            self._mic_rect = QRectF()
+            self._send_rect = QRectF()
+    
+    
     
     @staticmethod
     def _ease_in_out_cubic(t: float) -> float:
@@ -95,118 +223,7 @@ class KetaAvatar(QWidget):
         morphed.closeSubpath()
         return morphed
 
-    def __init__(self):
-        super().__init__()
-        self.state = "active"
-        self.phase = 0.0
-        self.blink_timer = 0.0
-        self.audio_level = 0.0
-        self._target_audio = 0.0
-        self.gaze_x = 0.0
-        self.gaze_y = 0.0
-        self._drag_offset = None
-        self.card_title = "KETA // ACTIVE CONTEXT"
-        self.card_lines = [
-            "Voice pipeline: Liam + Carlin RVC ready",
-            "Monitoring workspace & local context",
-            "Right-click to switch UI stages",
-        ]
-
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-
-        w, h = self.STATE_SIZES[self.state]
-        self.setFixedSize(w, h)
-
-        screen = QApplication.primaryScreen().availableGeometry()
-        self.move(
-            screen.x() + (screen.width() - w) // 2,
-            screen.y() + (screen.height() - h) // 2,
-        )
-
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self._tick)
-        self.timer.start(16)
-        
-        # Morphing state (handles any state -> any state automatically)
-        self.prev_state = self.state
-        self.morph_t = 1.0          # 1.0 = settled, < 1.0 = morphing
-        self.morph_duration = 0.42  # seconds per liquid transition
-        
-        # One-shot fun motion animations (spin, bounce, etc.)
-        self.active_anim = None     # e.g. "spin_360"
-        self.anim_t = 0.0           # 0.0 -> 1.0
-        self.anim_duration = 0.85   # seconds
-        self._drag_offset = None
-        
-        # 0.0 = tucked inside body (hidden), 1.0 = fully orbiting
-        self.droplet_t = 1.0 if self.state == "active" else 0.0
-        
-        # Dynamic gaze controller
-        self.gaze_x = 0.0
-        self.gaze_y = 0.0
-        self.is_engaged = False          # True when actively talking/working on a topic
-        self.gaze_mode = "forward"       # "forward" | "screen" | "cursor" | "ambient"
-        self.gaze_timer = 3.0            # Seconds until next natural gaze shift
-        self.ambient_target = (0.0, 0.0)
-        self._last_cursor_pos = QCursor.pos()
-        self._cursor_cooldown = 0.0      # Prevents snapping to every tiny mouse twitch
-        
-        # Global selection watcher state
-        self._lmb_was_down = False
-        self._sel_start_pos = None
-        self._is_selecting = False
-        self._selection_focus_pos = None
-        
-        # Active-form liquid hands & gesture engine
-        self.gesture = None
-        self.gesture_t = 0.0
-        self.gesture_duration = 3.2
-        self._gesture_is_manual = False
-        self.idle_threshold = 45.0                 # Must be idle 45s before any random gesture
-        self.random_gesture_timer = random.uniform(60.0, 120.0)
-        
-        #Text Prompt
-        self._base_size = (240, 240)
-        self._prompt_size = (540, 240)
-
-        # Fine stardust concentrated around Keta -> left side of the bar
-        self._sparkles = [
-            (
-                random.gauss(125.0, 52.0),           # x: dense near Keta & bridge
-                random.gauss(0.0, 22.0),             # y: soft vertical spread
-                random.uniform(0.6, 1.5),            # tiny pinpoint radius
-                random.uniform(0.0, 6.28),           # twinkle phase
-                random.random() < 0.14,              # ~14% are 4-point star flares
-            )
-            for _ in range(75)
-        ]
-
-
-        # Transparent text input overlaid inside the prompt capsule
-        self.prompt_input = QLineEdit(self)
-        self.prompt_input.setPlaceholderText("Ask me anything...")
-        self.prompt_input.setStyleSheet("""
-            QLineEdit {
-                background: transparent;
-                border: none;
-                color: #d4fbff;
-                font-size: 16px;
-                font-family: 'Segoe UI';
-                selection-background-color: #1f6f82;
-            }
-        """)
-        self.prompt_input.returnPressed.connect(self._submit_prompt)
-        self.prompt_input.hide()
-
-        # Clickable icon rects (updated during paint)
-        self._mic_rect = QRectF()
-        self._send_rect = QRectF()
-
-
+    
         
     def contextMenuEvent(self, event):
         self._drag_offset = None  # Cancel any active drag before opening menu
@@ -280,9 +297,13 @@ class KetaAvatar(QWidget):
             self.prompt_input.setFocus()
 
         elif old_state == "prompt":
+            self.prompt_input.clearFocus()
             self.prompt_input.hide()
             w, h = self._base_size
             self.setFixedSize(w, h)
+            self.activateWindow()
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+            QTimer.singleShot(0, self.setFocus)
             
     def set_worker_state(self, new_state: str):
         """Handles state changes from LLM/audio workers without closing an open prompt bar."""
@@ -868,82 +889,6 @@ class KetaAvatar(QWidget):
             painter.restore()
 
         
-    # --- FUN FORM: EMO ROBOT ---
-    def _paint_emo_robot(self, painter: QPainter):
-        body = self._get_silhouette("emo_robot")
-        rect = body.boundingRect()
-        cx, cy = rect.center().x(), rect.center().y()
-
-        # Headphones / side pods
-        painter.setBrush(QColor(18, 52, 66, 230))
-        painter.setPen(QPen(QColor(115, 245, 255, 190), 1.5))
-        painter.drawRoundedRect(QRectF(rect.left() - 10.0, cy - 22.0, 12.0, 44.0), 6.0, 6.0)
-        painter.drawRoundedRect(QRectF(rect.right() - 2.0, cy - 22.0, 12.0, 44.0), 6.0, 6.0)
-
-        # Shared 3D Fresnel glass body
-        self._render_glass_volume(painter, body, rect)
-
-        # Dark glossy face visor
-        visor = QRectF(cx - 44.0, cy - 34.0, 88.0, 68.0)
-        painter.setBrush(QColor(6, 16, 22, 235))
-        painter.setPen(QPen(QColor(80, 225, 245, 110), 1.2))
-        painter.drawRoundedRect(visor, 18.0, 18.0)
-
-        # Expressive EMO digital eyes (reacts to screen gaze + blink)
-        blink = 0.12 if 3.95 < self.blink_timer < 4.10 else 1.0
-        look_x = self.gaze_x * 8.0
-        look_y = self.gaze_y * 4.0
-        for sign in (-1, 1):
-            ex = cx + sign * 19.0 + look_x
-            ey = cy + look_y
-            painter.setBrush(QColor(90, 248, 255, 255))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(QRectF(ex - 11.0, ey - 13.0 * blink, 22.0, 26.0 * blink), 7.0, 7.0)
-
-    # --- FUN FORM: OLD CRT TV ---
-    def _paint_retro_tv(self, painter: QPainter):
-        body = self._get_silhouette("retro_tv")
-        rect = body.boundingRect()
-        cx, cy = rect.center().x(), rect.center().y()
-
-        # Rabbit-ear antennas on top
-        painter.setPen(QPen(QColor(125, 245, 255, 200), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawLine(QPointF(cx - 8.0, rect.top()), QPointF(cx - 32.0, rect.top() - 26.0))
-        painter.drawLine(QPointF(cx + 8.0, rect.top()), QPointF(cx + 32.0, rect.top() - 26.0))
-        painter.setBrush(QColor(150, 252, 255, 240))
-        painter.drawEllipse(QPointF(cx - 32.0, rect.top() - 26.0), 3.2, 3.2)
-        painter.drawEllipse(QPointF(cx + 32.0, rect.top() - 26.0), 3.2, 3.2)
-
-        # Shared 3D Fresnel glass casing
-        self._render_glass_volume(painter, body, rect)
-
-        # Inner curved CRT screen + right-side dials
-        screen_rect = QRectF(rect.left() + 12.0, rect.top() + 12.0, 82.0, 68.0)
-        painter.setBrush(QColor(8, 26, 34, 240))
-        painter.setPen(QPen(QColor(95, 235, 250, 140), 1.4))
-        painter.drawRoundedRect(screen_rect, 12.0, 12.0)
-
-        # Subtle animated CRT scanlines
-        painter.setPen(QPen(QColor(110, 245, 255, 28), 1.0))
-        offset = int(self.phase * 12.0) % 6
-        y = screen_rect.top() + 4.0 + offset
-        while y < screen_rect.bottom() - 4.0:
-            painter.drawLine(QPointF(screen_rect.left() + 4.0, y), QPointF(screen_rect.right() - 4.0, y))
-            y += 6.0
-
-        # Retro glowing eyes inside the CRT screen
-        scx, scy = screen_rect.center().x(), screen_rect.center().y()
-        painter.setBrush(QColor(135, 252, 255, 245))
-        painter.setPen(Qt.PenStyle.NoPen)
-        for sign in (-1, 1):
-            painter.drawEllipse(QPointF(scx + sign * 15.0 + self.gaze_x * 5.0, scy), 4.5, 5.5)
-
-        # Two retro tuning dials on the right panel
-        dial_x = rect.right() - 16.0
-        painter.setBrush(QColor(22, 68, 82, 230))
-        painter.setPen(QPen(QColor(130, 248, 255, 190), 1.2))
-        painter.drawEllipse(QPointF(dial_x, cy - 14.0), 6.0, 6.0)
-        painter.drawEllipse(QPointF(dial_x, cy + 8.0), 6.0, 6.0)
 
     def _get_silhouette(self, state: str) -> QPainterPath:
         w, h = self.width(), self.height()
@@ -1545,6 +1490,85 @@ class KetaAvatar(QWidget):
                 Qt.TextFlag.TextWordWrap,
                 line,
             )
+
+    # --- FUN FORM: EMO ROBOT ---
+    def _paint_emo_robot(self, painter: QPainter):
+        body = self._get_silhouette("emo_robot")
+        rect = body.boundingRect()
+        cx, cy = rect.center().x(), rect.center().y()
+
+        # Headphones / side pods
+        painter.setBrush(QColor(18, 52, 66, 230))
+        painter.setPen(QPen(QColor(115, 245, 255, 190), 1.5))
+        painter.drawRoundedRect(QRectF(rect.left() - 10.0, cy - 22.0, 12.0, 44.0), 6.0, 6.0)
+        painter.drawRoundedRect(QRectF(rect.right() - 2.0, cy - 22.0, 12.0, 44.0), 6.0, 6.0)
+
+        # Shared 3D Fresnel glass body
+        self._render_glass_volume(painter, body, rect)
+
+        # Dark glossy face visor
+        visor = QRectF(cx - 44.0, cy - 34.0, 88.0, 68.0)
+        painter.setBrush(QColor(6, 16, 22, 235))
+        painter.setPen(QPen(QColor(80, 225, 245, 110), 1.2))
+        painter.drawRoundedRect(visor, 18.0, 18.0)
+
+        # Expressive EMO digital eyes (reacts to screen gaze + blink)
+        blink = 0.12 if 3.95 < self.blink_timer < 4.10 else 1.0
+        look_x = self.gaze_x * 8.0
+        look_y = self.gaze_y * 4.0
+        for sign in (-1, 1):
+            ex = cx + sign * 19.0 + look_x
+            ey = cy + look_y
+            painter.setBrush(QColor(90, 248, 255, 255))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(QRectF(ex - 11.0, ey - 13.0 * blink, 22.0, 26.0 * blink), 7.0, 7.0)
+
+    # --- FUN FORM: OLD CRT TV ---
+    def _paint_retro_tv(self, painter: QPainter):
+        body = self._get_silhouette("retro_tv")
+        rect = body.boundingRect()
+        cx, cy = rect.center().x(), rect.center().y()
+
+        # Rabbit-ear antennas on top
+        painter.setPen(QPen(QColor(125, 245, 255, 200), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(cx - 8.0, rect.top()), QPointF(cx - 32.0, rect.top() - 26.0))
+        painter.drawLine(QPointF(cx + 8.0, rect.top()), QPointF(cx + 32.0, rect.top() - 26.0))
+        painter.setBrush(QColor(150, 252, 255, 240))
+        painter.drawEllipse(QPointF(cx - 32.0, rect.top() - 26.0), 3.2, 3.2)
+        painter.drawEllipse(QPointF(cx + 32.0, rect.top() - 26.0), 3.2, 3.2)
+
+        # Shared 3D Fresnel glass casing
+        self._render_glass_volume(painter, body, rect)
+
+        # Inner curved CRT screen + right-side dials
+        screen_rect = QRectF(rect.left() + 12.0, rect.top() + 12.0, 82.0, 68.0)
+        painter.setBrush(QColor(8, 26, 34, 240))
+        painter.setPen(QPen(QColor(95, 235, 250, 140), 1.4))
+        painter.drawRoundedRect(screen_rect, 12.0, 12.0)
+
+        # Subtle animated CRT scanlines
+        painter.setPen(QPen(QColor(110, 245, 255, 28), 1.0))
+        offset = int(self.phase * 12.0) % 6
+        y = screen_rect.top() + 4.0 + offset
+        while y < screen_rect.bottom() - 4.0:
+            painter.drawLine(QPointF(screen_rect.left() + 4.0, y), QPointF(screen_rect.right() - 4.0, y))
+            y += 6.0
+
+        # Retro glowing eyes inside the CRT screen
+        scx, scy = screen_rect.center().x(), screen_rect.center().y()
+        painter.setBrush(QColor(135, 252, 255, 245))
+        painter.setPen(Qt.PenStyle.NoPen)
+        for sign in (-1, 1):
+            painter.drawEllipse(QPointF(scx + sign * 15.0 + self.gaze_x * 5.0, scy), 4.5, 5.5)
+
+        # Two retro tuning dials on the right panel
+        dial_x = rect.right() - 16.0
+        painter.setBrush(QColor(22, 68, 82, 230))
+        painter.setPen(QPen(QColor(130, 248, 255, 190), 1.2))
+        painter.drawEllipse(QPointF(dial_x, cy - 14.0), 6.0, 6.0)
+        painter.drawEllipse(QPointF(dial_x, cy + 8.0), 6.0, 6.0)
+
+
     @staticmethod
     def _draw_star_flare(painter: QPainter, x: float, y: float, size: float, alpha: int):
         """Draws a crisp 4-point starlight flare."""
@@ -2033,10 +2057,17 @@ class KetaAvatar(QWidget):
             self.trigger_animation("spin_360")
 
     def keyPressEvent(self, event):
-        
-        if event.key() == Qt.Key.Key_Escape and self.state == "prompt":
+        key = event.key()
+
+        if key == Qt.Key.Key_Escape and self.state == "prompt":
             self.set_state("active")
             return
+
+        # Ignore form hotkeys while typing inside the prompt bar
+        if self.state == "prompt":
+            super().keyPressEvent(event)
+            return
+
         key_map = {
             Qt.Key.Key_1: lambda: self.set_state("badge"),
             Qt.Key.Key_2: lambda: self.set_state("active"),
@@ -2044,12 +2075,16 @@ class KetaAvatar(QWidget):
             Qt.Key.Key_4: lambda: self.set_state("card"),
             Qt.Key.Key_5: lambda: self.set_state("emo_robot"),
             Qt.Key.Key_6: lambda: self.set_state("retro_tv"),
-            Qt.Key.Key_6: lambda: self.set_state("prompt_bar"),
+            Qt.Key.Key_7: lambda: self.set_state("prompt"),
             Qt.Key.Key_Space: lambda: self.trigger_animation("spin_360"),
         }
-        action = key_map.get(event.key())
+
+        action = key_map.get(key)
         if action:
             action()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
 
 
