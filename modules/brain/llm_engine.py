@@ -1,5 +1,6 @@
 import json
 import re
+import time
 from pathlib import Path
 from typing import Iterator
 import requests
@@ -14,9 +15,13 @@ class KetaBrain:
         self,
         model: str = "qwen3.5:2b-q4_K_M",
         base_url: str = "http://localhost:11434",
+        num_ctx: int = 2048,
+        keep_alive: str = "15m",
     ):
         self.model = model
         self.url = f"{base_url}/api/chat"
+        self.num_ctx = num_ctx
+        self.keep_alive = keep_alive
         self.history: list[dict[str, str]] = [
             {"role": "system", "content": self._load_system_prompt()}
         ]
@@ -35,15 +40,34 @@ class KetaBrain:
         )
         return persona + identity_and_voice
 
+    def _build_options(self, num_predict: int = 80) -> dict:
+        return {
+            "num_ctx": self.num_ctx,
+            "num_predict": num_predict,
+            "temperature": 0.7,
+        }
+
     def warmup(self) -> None:
-        """Pre-loads the model into GPU VRAM at app startup."""
+        """Pre-loads weights at the exact num_ctx and caches the system prompt KV prefix."""
+        t0 = time.perf_counter()
+        payload = {
+            "model": self.model,
+            "messages": [self.history[0]],
+            "stream": False,
+            "think": False,
+            "keep_alive": self.keep_alive,
+            "options": self._build_options(num_predict=1),
+        }
         try:
-            requests.post(
-                self.url,
-                json={"model": self.model, "messages": [], "keep_alive": "15m"},
-                timeout=30,
+            resp = requests.post(self.url, json=payload, timeout=45)
+            resp.raise_for_status()
+            data = resp.json()
+            load_s = data.get("load_duration", 0) / 1e9
+            prefill_s = data.get("prompt_eval_duration", 0) / 1e9
+            print(
+                f"[Keta Brain] Ready in {time.perf_counter() - t0:.2f}s "
+                f"(load={load_s:.2f}s, sys_prefill={prefill_s:.2f}s, ctx={self.num_ctx})"
             )
-            print(f"[Keta Brain] {self.model} pre-loaded in Ollama")
         except Exception as exc:
             print(f"[Keta Brain] Warmup skipped: {exc}")
 
@@ -57,12 +81,8 @@ class KetaBrain:
             "messages": self.history,
             "stream": False,
             "think": False,
-            "keep_alive": "15m",
-            "options": {
-                "num_ctx": 1024,
-                "num_predict": 80,
-                "temperature": 0.7,
-            },
+            "keep_alive": self.keep_alive,
+            "options": self._build_options(num_predict=80),
         }
 
         resp = requests.post(self.url, json=payload, timeout=90)
@@ -82,12 +102,8 @@ class KetaBrain:
             "messages": self.history,
             "stream": True,
             "think": False,
-            "keep_alive": "15m",
-            "options": {
-                "num_ctx": 1024,
-                "num_predict": 80,
-                "temperature": 0.7,
-            },
+            "keep_alive": self.keep_alive,
+            "options": self._build_options(num_predict=80),
         }
 
         full_reply: list[str] = []
@@ -125,6 +141,9 @@ class KetaBrain:
                         buf = ""
 
                 if data.get("done"):
+                    load_s = data.get("load_duration", 0) / 1e9
+                    prefill_s = data.get("prompt_eval_duration", 0) / 1e9
+                    print(f"[Ollama] load={load_s:.2f}s | prefill={prefill_s:.2f}s")
                     break
 
         tail = re.sub(r"[*`#]+", "", buf).strip()
