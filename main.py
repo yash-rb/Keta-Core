@@ -14,7 +14,7 @@ sys.excepthook = traceback.print_exception
 
 def main():
     app = QApplication(sys.argv)
-
+    brain = KetaBrain()
     # Pre-warm Kokoro in the background so reply #1 has no cold-start delay
     threading.Thread(target=brain.warmup, daemon=True).start()
     threading.Thread(target=warmup_tts, daemon=True).start()

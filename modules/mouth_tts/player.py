@@ -79,7 +79,7 @@ class LivePipelineWorker(QThread):
     def run(self):
         stream = None
         try:
-            from modules.mouth_tts.tts_engine import synthesize_chunk
+        
 
             self.bridge.engaged_changed.emit(True)
             self.bridge.state_changed.emit("active")
@@ -161,6 +161,7 @@ class LivePipelineWorker(QThread):
                     break
 
                 samples, sample_rate = item
+                
                 if not speaking_started:
                     self.bridge.state_changed.emit("speaking")
                     speaking_started = True
