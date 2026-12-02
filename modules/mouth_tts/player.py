@@ -96,11 +96,19 @@ class LivePipelineWorker(QThread):
                         return
                     except queue.Full:
                         continue
-
+                    
+            def handle_ui_action(kind: str, value: str):
+                if kind == "state":
+                    self.bridge.state_changed.emit(value)
+                elif kind == "animation":
+                    self.bridge.animation_triggered.emit(value)
+                    
             def llm_producer():
                 first_logged = False
                 try:
-                    for chunk in self.brain.ask_stream_chunks(self.user_text):
+                    for chunk in self.brain.ask_stream_chunks(
+                        self.user_text, on_ui_action=handle_ui_action
+                    ):
                         if self._stop_requested:
                             break
                         if not first_logged:

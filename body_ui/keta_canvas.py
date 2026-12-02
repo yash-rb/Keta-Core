@@ -16,13 +16,17 @@ from PyQt6.QtGui import (
     QPainterPathStroker,
     QTransform,
     QBrush,
-
+    QPolygonF,
     
 )
 from PyQt6.QtWidgets import QApplication, QWidget, QMenu, QLineEdit
 
 class _LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+    
+
+    
+
 
 
 def get_system_idle_seconds() -> float:
@@ -68,6 +72,8 @@ class KetaAvatar(QWidget):
     
     prompt_submitted = pyqtSignal(str)
     mic_toggled = pyqtSignal()
+    selection_copied = pyqtSignal(str)
+
     
     def __init__(self):
             super().__init__()
@@ -138,6 +144,18 @@ class KetaAvatar(QWidget):
             self._is_selecting = False
             self._selection_focus_pos = None
             
+            # Auto-copy selection settings
+            self.auto_copy_enabled = True
+            self.last_copied_text = ""
+            self._skip_copy_classes = {
+                "ConsoleWindowClass",              # CMD / PowerShell
+                "CASCADIA_HOSTING_WINDOW_CLASS",   # Windows Terminal
+                "Progman",                         # Desktop wallpaper
+                "WorkerW",                         # Desktop icon layer
+                "Shell_TrayWnd",                   # Taskbar
+            }
+
+            
             # Active-form liquid hands & gesture engine
             self.gesture = None
             self.gesture_t = 0.0
@@ -182,7 +200,11 @@ class KetaAvatar(QWidget):
             # Clickable icon rects (updated during paint)
             self._mic_rect = QRectF()
             self._send_rect = QRectF()
-    
+            
+            # Head sticker visual cue for auto-copy
+            self._copy_sticker_timer = 0.0
+            self._copy_sticker_duration = 2.2
+        
     
     
     @staticmethod
@@ -257,6 +279,14 @@ class KetaAvatar(QWidget):
         #Temporary Gaze testing to be DELTETE
         engaged_label = "Mode: Engaged (ON)" if self.is_engaged else "Mode: Engaged (OFF)"
         menu.addAction(engaged_label, lambda: self.set_engaged(not self.is_engaged))
+
+        auto_copy_action = menu.addAction("Auto-Copy on Select")
+        auto_copy_action.setCheckable(True)
+        auto_copy_action.setChecked(self.auto_copy_enabled)
+        auto_copy_action.toggled.connect(
+            lambda checked: setattr(self, "auto_copy_enabled", checked)
+        )
+        menu.addSeparator()
 
         menu.addAction("Quit Keta", self.close)
         
@@ -334,6 +364,9 @@ class KetaAvatar(QWidget):
             
             
         self._update_gaze(0.016)
+        if self._copy_sticker_timer > 0.0:
+         self._copy_sticker_timer = max(0.0, self._copy_sticker_timer - 0.016)
+
             
         if self.morph_t < 1.0:
             self.morph_t = min(1.0, self.morph_t + (0.016 / self.morph_duration))
@@ -775,6 +808,130 @@ class KetaAvatar(QWidget):
             painter.drawEllipse(QPointF(mx, my), 6.2, 3.6)
             painter.restore()
 
+    def _draw_copy_sticker(self, painter: QPainter):
+        """Draws an animated sticky-note sticker on Keta's forehead when text is copied."""
+        if self._copy_sticker_timer <= 0.0:
+            return
+
+        total = self._copy_sticker_duration
+        elapsed = total - self._copy_sticker_timer
+        remaining = self._copy_sticker_timer
+
+        # 3-phase animation: slap-on bounce -> stuck -> gentle peel-off
+        if elapsed < 0.22:
+            t = elapsed / 0.22
+            # Slight overshoot so it feels like a sticker slapping onto the head
+            scale = 0.35 + 0.80 * math.sin(t * math.pi * 0.65)
+            opacity = min(1.0, t * 2.2)
+            drop_y = (1.0 - t) * -12.0
+            extra_rot = (1.0 - t) * -10.0
+        elif remaining < 0.35:
+            t = remaining / 0.35
+            scale = 0.85 + 0.15 * t
+            opacity = t
+            drop_y = (1.0 - t) * -10.0
+            extra_rot = (1.0 - t) * 14.0
+        else:
+            scale = 1.0
+            opacity = 1.0
+            drop_y = 0.0
+            extra_rot = math.sin(self.phase * 1.4) * 1.8
+
+        # Anchor on Keta's upper-right forehead (adjusted for prompt bar layout)
+        bob = math.sin(self.phase * 1.1) * 3.0
+        if self.state == "prompt":
+            ax = 96.0
+            ay = self.height() / 2.0 - 44.0 + drop_y
+        else:
+            ax = self.width() / 2.0 + 30.0
+            ay = self.height() / 2.0 - 48.0 + bob + drop_y
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setOpacity(max(0.0, min(1.0, opacity)))
+        painter.translate(ax, ay)
+        painter.rotate(14.0 + extra_rot)
+        painter.scale(scale, scale)
+
+        s = 15.0     # Half-size (30x30 sticker)
+        fold = 7.5   # Curled bottom-right corner size
+
+        # Sticker silhouette with folded corner
+        note_path = QPainterPath()
+        note_path.moveTo(-s, -s)
+        note_path.lineTo(s, -s)
+        note_path.lineTo(s, s - fold)
+        note_path.lineTo(s - fold, s)
+        note_path.lineTo(-s, s)
+        note_path.closeSubpath()
+
+        # Neon yellow outer glow halo
+        glow_r = s * 2.15
+        glow = QRadialGradient(QPointF(0.0, 0.0), glow_r)
+        glow.setColorAt(0.0, QColor(238, 255, 20, 150))
+        glow.setColorAt(0.55, QColor(225, 255, 0, 55))
+        glow.setColorAt(1.0, QColor(225, 255, 0, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(glow)
+        painter.drawEllipse(QPointF(0.0, 0.0), glow_r, glow_r)
+
+        # Soft drop shadow so it sits visibly on top of Keta's head
+        painter.save()
+        painter.translate(2.0, 3.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(4, 18, 26, 110))
+        painter.drawPath(note_path)
+        painter.restore()
+
+        # Electric neon yellow fill + bright glowing rim
+        note_grad = QLinearGradient(-s, -s, s, s)
+        note_grad.setColorAt(0.0, QColor(250, 255, 115, 252))
+        note_grad.setColorAt(1.0, QColor(228, 255, 0, 252))
+        painter.setBrush(note_grad)
+        painter.setPen(QPen(QColor(255, 255, 200, 245), 1.4))
+        painter.drawPath(note_path)
+
+        # Top glossy highlight strip
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 240, 140))
+        painter.drawRect(QRectF(-s + 1.0, -s + 1.0, (s * 2.0) - 2.0, 4.5))
+
+        # Curled bottom-right corner flap
+        flap = QPolygonF([
+            QPointF(s, s - fold),
+            QPointF(s - fold, s - fold),
+            QPointF(s - fold, s),
+        ])
+        painter.setBrush(QColor(196, 224, 0, 250))
+        painter.setPen(QPen(QColor(145, 170, 0, 220), 0.9))
+        painter.drawPolygon(flap)
+
+        # High-contrast dark checkmark so it pops against neon yellow
+        check_pen = QPen(
+            QColor(14, 22, 28, 250),
+            3.0,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        painter.setPen(check_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        check = QPainterPath()
+        check.moveTo(-7.5, 0.5)
+        check.lineTo(-2.0, 5.5)
+        check.lineTo(7.0, -5.5)
+        painter.drawPath(check)
+
+        # Neon yellow pop sparkles right when the sticker lands
+        if elapsed < 0.35:
+            spark_a = int(245 * (1.0 - elapsed / 0.35))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(242, 255, 45, spark_a))
+            painter.drawEllipse(QPointF(s + 5.0, -s - 2.0), 2.5, 2.5)
+            painter.drawEllipse(QPointF(-s - 4.0, -s + 3.0), 1.9, 1.9)
+
+        painter.restore()
+        
     def _glass_gradient(self, top_left: QPointF, bottom_right: QPointF) -> QLinearGradient:
         grad = QLinearGradient(top_left, bottom_right)
         grad.setColorAt(0.0, QColor(28, 72, 86, 210))
@@ -1773,6 +1930,8 @@ class KetaAvatar(QWidget):
                 self._paint_retro_tv(painter)
             elif self.state == "prompt": 
                 self._paint_prompt(painter)
+                
+            self._draw_copy_sticker(painter)
             return
 
         # Morphing: liquid 3D glass transition between ANY two states
@@ -1841,7 +2000,10 @@ class KetaAvatar(QWidget):
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.setPen(QPen(QColor(110, 245, 255, 215), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                     painter.drawPath(brow)
+                    
             painter.restore()
+
+
 
     #For eyes movement
     def set_engaged(self, engaged: bool):
@@ -2004,10 +2166,70 @@ class KetaAvatar(QWidget):
 
         return (gx, gy)
 
+    def _is_safe_to_auto_copy(self) -> bool:
+        """Prevents sending Ctrl+C to terminals, the desktop, Keta itself, or while modifiers are held."""
+        if not self.auto_copy_enabled or self.isActiveWindow():
+            return False
+
+        user32 = ctypes.windll.user32
+
+        # Skip if Ctrl (0x11) or Alt (0x12) is currently pressed
+        if (user32.GetAsyncKeyState(0x11) & 0x8000) or (user32.GetAsyncKeyState(0x12) & 0x8000):
+            return False
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd or hwnd == int(self.winId()):
+            return False
+
+        cls_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls_buf, 256)
+        if cls_buf.value in self._skip_copy_classes:
+            return False
+
+        return True
+
+    def _send_ctrl_c(self):
+        """Injects a clean Ctrl+C keypress into the active Windows app."""
+        user32 = ctypes.windll.user32
+        VK_CONTROL = 0x11
+        VK_C = 0x43
+        KEYEVENTF_KEYUP = 0x0002
+
+        user32.keybd_event(VK_CONTROL, 0, 0, 0)
+        user32.keybd_event(VK_C, 0, 0, 0)
+        user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
+        user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+
     def _on_selection_finished(self, start_pos, end_pos):
-        """Hook triggered when the user finishes a drag-selection anywhere on screen."""
-        # Future Milestone: trigger auto-copy / clipboard read or emit KetaBridge signal here
-        pass
+        """Auto-copies highlighted text to the Windows clipboard right after drag-release."""
+        if not self._is_safe_to_auto_copy():
+            return
+
+        user32 = ctypes.windll.user32
+        seq_before = user32.GetClipboardSequenceNumber()
+
+        def _trigger_copy():
+            if not self._is_safe_to_auto_copy():
+                return
+            self._send_ctrl_c()
+            QTimer.singleShot(80, lambda: _read_result(seq_before))
+
+        def _read_result(prev_seq: int):
+            if user32.GetClipboardSequenceNumber() == prev_seq:
+                return  # Nothing was actually selectable (e.g., dragged a window or image)
+            text = QApplication.clipboard().text().strip()
+            if not text:
+                return
+            self.last_copied_text = text
+            self._copy_sticker_timer = self._copy_sticker_duration
+
+            self.selection_copied.emit(text)
+            preview = text.replace("\n", " ")[:80]
+            print(f"[Keta Auto-Copy] {preview}{'...' if len(text) > 80 else ''}")
+
+        # Brief 60 ms delay lets the target app finalize its selection after mouse-up
+        QTimer.singleShot(60, _trigger_copy)
+
 
     def trigger_gesture(self, name: str, duration: float = 3.2, manual: bool = True):
         if self.state != "active":
