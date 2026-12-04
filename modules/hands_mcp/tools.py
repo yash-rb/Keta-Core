@@ -4,6 +4,7 @@ import subprocess
 import threading
 import urllib.parse
 import webbrowser
+from memory.memory_store import get_memory_store
 from pathlib import Path
 from typing import Callable
 
@@ -146,6 +147,44 @@ OLLAMA_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember_fact",
+            "description": "Permanently remember a fact, preference, name, or goal about Yash across restarts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Short topic key, e.g. favorite_editor, exam_subject, mic_model",
+                    },
+                    "value": {
+                        "type": "string",
+                        "description": "The fact to store",
+                    },
+                },
+                "required": ["key", "value"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_memory",
+            "description": "Search Keta's long-term memory and past chats for a specific topic.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Topic or keywords to look up",
+                    }
+                },
+                "required": ["query"],
+            },
+        },
+    },
 ]
 
 
@@ -253,4 +292,13 @@ def execute_tool(
             else:
                 on_ui_action("state", mode)
         return f"Switched Keta avatar to {mode}."
+    
+    if name == "remember_fact":
+        store = get_memory_store()
+        return store.save_fact(str(args.get("key", "")), str(args.get("value", "")))
+    if name == "recall_memory":
+        store = get_memory_store()
+        hits = store.search_memories(str(args.get("query", "")), limit=3)
+        return " | ".join(hits) if hits else "No matching memory found."
+    
     return f"Unknown tool: {name}"

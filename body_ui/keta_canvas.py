@@ -1,6 +1,7 @@
 import math
 import sys
 import ctypes
+import traceback
 import random
 from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF, pyqtSignal
 from PyQt6.QtGui import (
@@ -1897,111 +1898,118 @@ class KetaAvatar(QWidget):
         
     def paintEvent(self, event):
         painter = QPainter(self)
-        
-        if self.active_anim == "spin_360":
-            eased_a = self._ease_in_out_cubic(self.anim_t)
-            angle = eased_a * 2.0 * math.pi
-            scale_x = math.cos(angle)
-            # Keep a tiny minimum width at 90°/270° so it looks like thick 3D glass
-            if abs(scale_x) < 0.06:
-                scale_x = 0.06 if scale_x >= 0 else -0.06
-            hop_y = -math.sin(eased_a * math.pi) * 14.0
+        try:
+            if self.active_anim == "spin_360":
+                eased_a = self._ease_in_out_cubic(self.anim_t)
+                angle = eased_a * 2.0 * math.pi
+                scale_x = math.cos(angle)
+                # Keep a tiny minimum width at 90°/270° so it looks like thick 3D glass
+                if abs(scale_x) < 0.06:
+                    scale_x = 0.06 if scale_x >= 0 else -0.06
+                hop_y = -math.sin(eased_a * math.pi) * 14.0
 
-            cx, cy = self.width() / 2.0, self.height() / 2.0
-            painter.translate(cx, cy + hop_y)
-            painter.scale(scale_x, 1.0)
-            painter.translate(-cx, -cy)
-            
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                cx, cy = self.width() / 2.0, self.height() / 2.0
+                painter.translate(cx, cy + hop_y)
+                painter.scale(scale_x, 1.0)
+                painter.translate(-cx, -cy)
 
-        if self.morph_t >= 1.0:
-            # Settled: render full stage normally
-            if self.state == "badge":
-                self._paint_badge(painter)
-            elif self.state == "active":
-                self._paint_active(painter)
-            elif self.state == "speaking":
-                self._paint_speaking(painter)
-            elif self.state == "card":
-                self._paint_card(painter)
-            elif self.state == "emo_robot":
-                self._paint_emo_robot(painter)
-            elif self.state == "retro_tv":
-                self._paint_retro_tv(painter)
-            elif self.state == "prompt": 
-                self._paint_prompt(painter)
-                
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+            if self.morph_t >= 1.0:
+                # Settled: render full stage normally
+                if self.state == "badge":
+                    self._paint_badge(painter)
+                elif self.state == "active":
+                    self._paint_active(painter)
+                elif self.state == "speaking":
+                    self._paint_speaking(painter)
+                elif self.state == "card":
+                    self._paint_card(painter)
+                elif self.state == "emo_robot":
+                    self._paint_emo_robot(painter)
+                elif self.state == "retro_tv":
+                    self._paint_retro_tv(painter)
+                elif self.state == "prompt":
+                    self._paint_prompt(painter)
+
+                self._draw_copy_sticker(painter)
+                return
+
+            # Morphing: liquid 3D glass transition between ANY two states
+            eased = self._ease_in_out_cubic(self.morph_t)
+            path_a = self._get_silhouette(self.prev_state)
+            path_b = self._get_silhouette(self.state)
+            morphed = self._morph_paths(path_a, path_b, eased, count=96)
+
+            # 1. Soft ambient aura centered on the morphed body
+            center = morphed.boundingRect().center()
+            halo = QRadialGradient(center, 92.0)
+            halo.setColorAt(0.0, QColor(42, 228, 248, 62))
+            halo.setColorAt(0.55, QColor(20, 175, 205, 20))
+            halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+            painter.setBrush(halo)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(center, 92.0, 92.0)
+
+            # Droplets smoothly emerge or absorb during morphs
+            if self.droplet_t > 0.001:
+                self._draw_active_droplets(painter, center.x(), center.y(), self.droplet_t)
+
+            # 2. Render shared 3D Fresnel glass volume on the morphing shape
+            self._render_glass_volume(painter, morphed, morphed.boundingRect())
+
+            # 3. Smoothly interpolate eye positions, sizes, gaze, and eyebrows
+            l_a, r_a, rx_a, ry_a, brow_a, vis_a = self._get_eye_params(self.prev_state)
+            l_b, r_b, rx_b, ry_b, brow_b, vis_b = self._get_eye_params(self.state)
+
+            if vis_a or vis_b:
+                eye_alpha = (1.0 if vis_a else 0.0) * (1.0 - eased) + (1.0 if vis_b else 0.0) * eased
+                brow_alpha = brow_a + (brow_b - brow_a) * eased
+                rx = rx_a + (rx_b - rx_a) * eased
+                ry = (ry_a + (ry_b - ry_a) * eased) * (0.15 if 3.95 < self.blink_timer < 4.10 else 1.0)
+
+                left_pos = QPointF(l_a.x() + (l_b.x() - l_a.x()) * eased, l_a.y() + (l_b.y() - l_a.y()) * eased)
+                right_pos = QPointF(r_a.x() + (r_b.x() - r_a.x()) * eased, r_a.y() + (r_b.y() - r_a.y()) * eased)
+                brow_lift = math.sin(self.phase * 1.05) * 1.2
+
+                painter.save()
+                for pos, side in ((left_pos, -1), (right_pos, 1)):
+                    painter.setOpacity(eye_alpha)
+                    eye_glow = QRadialGradient(pos, 10.0)
+                    eye_glow.setColorAt(0.0, QColor(95, 250, 255, 162))
+                    eye_glow.setColorAt(0.55, QColor(40, 235, 250, 50))
+                    eye_glow.setColorAt(1.0, QColor(0, 210, 255, 0))
+                    painter.setBrush(eye_glow)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawEllipse(pos, 10.0, 10.0)
+
+                    painter.setBrush(QColor(130, 252, 255, 255))
+                    painter.drawEllipse(pos, rx, ry)
+
+                    # Smoothly fade eyebrows in/out during transition
+                    if brow_alpha > 0.01:
+                        painter.setOpacity(brow_alpha)
+                        brow = QPainterPath()
+                        by = pos.y() - 13.0 - brow_lift
+                        if side == -1:
+                            brow.moveTo(pos.x() - 8.5, by + 2.5)
+                            brow.quadTo(pos.x() - 1.5, by - 2.2, pos.x() + 6.5, by - 0.8)
+                        else:
+                            brow.moveTo(pos.x() - 6.5, by - 0.8)
+                            brow.quadTo(pos.x() + 1.5, by - 2.2, pos.x() + 8.5, by + 2.5)
+                        painter.setBrush(Qt.BrushStyle.NoBrush)
+                        painter.setPen(QPen(QColor(110, 245, 255, 215), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                        painter.drawPath(brow)
+
+                painter.restore()
+
             self._draw_copy_sticker(painter)
-            return
 
-        # Morphing: liquid 3D glass transition between ANY two states
-        eased = self._ease_in_out_cubic(self.morph_t)
-        path_a = self._get_silhouette(self.prev_state)
-        path_b = self._get_silhouette(self.state)
-        morphed = self._morph_paths(path_a, path_b, eased, count=96)
-
-        # 1. Soft ambient aura centered on the morphed body
-        center = morphed.boundingRect().center()
-        halo = QRadialGradient(center, 92.0)
-        halo.setColorAt(0.0, QColor(42, 228, 248, 62))
-        halo.setColorAt(0.55, QColor(20, 175, 205, 20))
-        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.setBrush(halo)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(center, 92.0, 92.0)
-        
-        # Droplets smoothly emerge or absorb during morphs
-        if self.droplet_t > 0.001:
-         self._draw_active_droplets(painter, center.x(), center.y(), self.droplet_t)
-
-
-        # 2. Render shared 3D Fresnel glass volume on the morphing shape
-        self._render_glass_volume(painter, morphed, morphed.boundingRect())
-
-        # 3. Smoothly interpolate eye positions, sizes, gaze, and eyebrows
-        l_a, r_a, rx_a, ry_a, brow_a, vis_a = self._get_eye_params(self.prev_state)
-        l_b, r_b, rx_b, ry_b, brow_b, vis_b = self._get_eye_params(self.state)
-
-        if vis_a or vis_b:
-            eye_alpha = (1.0 if vis_a else 0.0) * (1.0 - eased) + (1.0 if vis_b else 0.0) * eased
-            brow_alpha = brow_a + (brow_b - brow_a) * eased
-            rx = rx_a + (rx_b - rx_a) * eased
-            ry = (ry_a + (ry_b - ry_a) * eased) * (0.15 if 3.95 < self.blink_timer < 4.10 else 1.0)
-
-            left_pos = QPointF(l_a.x() + (l_b.x() - l_a.x()) * eased, l_a.y() + (l_b.y() - l_a.y()) * eased)
-            right_pos = QPointF(r_a.x() + (r_b.x() - r_a.x()) * eased, r_a.y() + (r_b.y() - r_a.y()) * eased)
-            brow_lift = math.sin(self.phase * 1.05) * 1.2
-
-            painter.save()
-            for pos, side in ((left_pos, -1), (right_pos, 1)):
-                painter.setOpacity(eye_alpha)
-                eye_glow = QRadialGradient(pos, 10.0)
-                eye_glow.setColorAt(0.0, QColor(95, 250, 255, 162))
-                eye_glow.setColorAt(0.55, QColor(40, 235, 250, 50))
-                eye_glow.setColorAt(1.0, QColor(0, 210, 255, 0))
-                painter.setBrush(eye_glow)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(pos, 10.0, 10.0)
-
-                painter.setBrush(QColor(130, 252, 255, 255))
-                painter.drawEllipse(pos, rx, ry)
-
-                # Smoothly fade eyebrows in/out during transition
-                if brow_alpha > 0.01:
-                    painter.setOpacity(brow_alpha)
-                    brow = QPainterPath()
-                    by = pos.y() - 13.0 - brow_lift
-                    if side == -1:
-                        brow.moveTo(pos.x() - 8.5, by + 2.5)
-                        brow.quadTo(pos.x() - 1.5, by - 2.2, pos.x() + 6.5, by - 0.8)
-                    else:
-                        brow.moveTo(pos.x() - 6.5, by - 0.8)
-                        brow.quadTo(pos.x() + 1.5, by - 2.2, pos.x() + 8.5, by + 2.5)
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.setPen(QPen(QColor(110, 245, 255, 215), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                    painter.drawPath(brow)
-                    
-            painter.restore()
+        except Exception:
+            traceback.print_exc()
+        finally:
+            if painter.isActive():
+                painter.end()
 
 
 
